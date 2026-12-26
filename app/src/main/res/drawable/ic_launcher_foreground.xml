@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimal concentric EchoMind voice orb rings -->
+    <path
+        android:fillColor="#26FFFFFF"
+        android:pathData="M54,20a34,34 0 1,0 0,68a34,34 0 1,0 0,-68z" />
+    <path
+        android:fillColor="#4DFFFFFF"
+        android:pathData="M54,30a24,24 0 1,0 0,48a24,24 0 1,0 0,-48z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,41a13,13 0 1,0 0,26a13,13 0 1,0 0,-26z" />
+</vector>
