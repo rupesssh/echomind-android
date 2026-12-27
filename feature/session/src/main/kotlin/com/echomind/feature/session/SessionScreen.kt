@@ -554,20 +554,27 @@ class SessionViewModel @Inject constructor(
         val now = System.currentTimeMillis()
 
         // Silently refine baseline during session 1 (and session 2 if needed for confidence)
-        val finalProfiles: List<DomainProfile> = if (silentCalibrationPass && attempts.size >= 4) {
+        val rawFinalProfiles: Map<SkillDomain, DomainProfile> = if (silentCalibrationPass && attempts.size >= 4) {
             val calibrated = calibrator.computeInitialProfiles(attempts, now)
             if (priorCalibrationCount == 0) {
-                calibrated
+                calibrated.associateBy { it.domain }
             } else {
                 // Blend session 2 gently with session 1 baseline
-                calibrated.map { fresh ->
+                calibrated.associate { fresh ->
                     val prev = currentProfiles[fresh.domain] ?: fresh
-                    prev.copy(rating = (prev.rating * 0.55f + fresh.rating * 0.45f).coerceIn(1f, 20f))
+                    fresh.domain to prev.copy(rating = (prev.rating * 0.55f + fresh.rating * 0.45f).coerceIn(1f, 20f))
                 }
             }
         } else {
-            currentProfiles.values.toList()
+            currentProfiles.toMap()
         }
+
+        // Apply warm-up delta caps + guarded CHC-grounded cross-domain correlation
+        val finalProfiles: List<DomainProfile> = adaptive.reconcileSessionProfiles(
+            startProfiles = sessionStartProfiles,
+            endProfiles = rawFinalProfiles,
+            sessionCountAfterThis = priorCalibrationCount + 1
+        )
 
         val needsMoreAutoCheck = attempts.size < 6 || priorCalibrationCount == 0
         repository.updateSettings {

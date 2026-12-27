@@ -30,19 +30,20 @@ enum class DrillType(
 }
 
 enum class SessionDuration(val minutes: Int, val label: String, val shortLabel: String) {
-    FIVE(5, "5 min", "5m"),
+    FIVE(5, "5 min · Quick", "5m"),
     TEN(10, "10 min", "10m"),
     FIFTEEN(15, "15 min", "15m"),
     TWENTY(20, "20 min", "20m");
 
     val totalSeconds: Int get() = minutes * 60
+    val isQuickRefresh: Boolean get() = this == FIVE
 
     companion object {
         fun fromMinutes(minutes: Int?): SessionDuration = when (minutes) {
-            10 -> TEN
+            5 -> FIVE
             15 -> FIFTEEN
             20 -> TWENTY
-            else -> FIVE
+            else -> TEN
         }
     }
 }
@@ -174,7 +175,7 @@ data class UserSettings(
     val reminderMinute: Int = 0,
     val calibrationCompleted: Boolean = false,
     val calibrationSessionsCompleted: Int = 0,
-    val preferredDuration: SessionDuration = SessionDuration.FIVE,
+    val preferredDuration: SessionDuration = SessionDuration.TEN,
     val preferredVoiceName: String? = null
 )
 
@@ -191,5 +192,7 @@ data class BenchmarkSnapshot(
     val overallLevel: Float,
     val avgAccuracy: Float,
     val avgLatencyMs: Long,
-    val maxSpan: Int
+    val maxSpan: Int,
+    val masteryIndex: Int = 0,
+    val delayedRecallScore: Float? = null
 )

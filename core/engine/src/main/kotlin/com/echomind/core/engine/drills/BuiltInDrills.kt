@@ -62,7 +62,7 @@ class EchoSpanDrill(
 
     override fun generatePrompt(context: DrillContext): DrillPrompt {
         val rng = Random(context.seed + context.trialIndex * 97L)
-        val length = adaptive.recommendedSequenceLength(context.domainRating)
+        val length = adaptive.recommendedSequenceLength(context.domainRating, rng)
         val backward = context.domainRating >= 4.0f && (context.trialIndex % 2 == 1)
         val useWords = context.trialIndex % 3 == 2
 
@@ -92,7 +92,8 @@ class EchoSpanDrill(
             spanLength = tokens.size,
             speechRate = context.speechRate,
             coachingHint = "Try grouping items in pairs inside your mind.",
-            maxListenMs = 11_000L
+            maxListenMs = 12_000L,
+            difficultyLevel = context.domainRating
         )
     }
 
@@ -145,7 +146,8 @@ class StoryWeaveDrill(
             delayedExpectedText = story.followUpAnswer,
             speechRate = context.speechRate,
             coachingHint = "Turn names and numbers into one vivid mental snapshot.",
-            maxListenMs = 12_000L
+            maxListenMs = 15_000L,
+            difficultyLevel = context.domainRating
         )
     }
 
@@ -173,7 +175,7 @@ class ChunkQuestDrill(
 
     override fun generatePrompt(context: DrillContext): DrillPrompt {
         val rng = Random(context.seed + context.trialIndex * 131L)
-        val totalDigits = (adaptive.recommendedSequenceLength(context.domainRating) + 1).coerceIn(5, 8)
+        val totalDigits = (adaptive.recommendedSequenceLength(context.domainRating, rng) + 1).coerceIn(5, 8)
         val digits = List(totalDigits) { rng.nextInt(0, 10).toString() }
         val chunkSize = if (totalDigits >= 6) 3 else 2
         val chunked = digits.chunked(chunkSize).joinToString(" ... ") { it.joinToString(" ") }
@@ -188,6 +190,7 @@ class ChunkQuestDrill(
             expectedTokens = digits,
             expectedText = digits.chunked(chunkSize).joinToString(" - ") { it.joinToString("") },
             orderedMatters = true,
+            difficultyLevel = context.domainRating,
             isSequence = true,
             spanLength = totalDigits,
             speechRate = context.speechRate,

@@ -196,16 +196,19 @@ fun DurationSelector(
 }
 
 /**
- * Minimal horizontal bar showing a single skill domain's progress percentage (0–100%).
+ * Minimal horizontal bar showing a single skill domain's progress percentage (0–100%),
+ * or "Not tried yet" with an empty track when unpracticed.
  */
 @Composable
 fun DomainProgressBar(
     label: String,
-    progressFraction: Float,
+    progressFraction: Float?,
     deltaPct: Int? = null,
+    attemptCount: Int = 0,
     modifier: Modifier = Modifier
 ) {
-    val clamped = progressFraction.coerceIn(0f, 1f)
+    val practiced = progressFraction != null
+    val clamped = (progressFraction ?: 0f).coerceIn(0f, 1f)
     val pct = (clamped * 100).toInt()
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
@@ -213,26 +216,43 @@ fun DomainProgressBar(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (deltaPct != null && deltaPct != 0) {
-                    val sign = if (deltaPct > 0) "+" else ""
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                if (practiced && attemptCount in 1..4) {
                     Text(
-                        text = "$sign$deltaPct%",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (deltaPct > 0) EchoColors.Success else EchoColors.SoftCoral
+                        text = "$attemptCount ${if (attemptCount == 1) "try" else "tries"}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
                     )
                 }
+            }
+            if (!practiced) {
                 Text(
-                    text = "$pct%",
+                    text = "Not tried yet",
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
                 )
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (deltaPct != null && deltaPct != 0) {
+                        val sign = if (deltaPct > 0) "+" else ""
+                        Text(
+                            text = "$sign$deltaPct%",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (deltaPct > 0) EchoColors.Success else EchoColors.SoftCoral
+                        )
+                    }
+                    Text(
+                        text = "$pct%",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
         Spacer(Modifier.height(6.dp))
@@ -243,55 +263,119 @@ fun DomainProgressBar(
                 .clip(RoundedCornerShape(4.dp))
                 .background(MaterialTheme.colorScheme.surfaceVariant)
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth(clamped.coerceAtLeast(0.05f))
-                    .height(8.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(MaterialTheme.colorScheme.primary)
-            )
+            if (practiced && clamped > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(clamped.coerceAtLeast(0.03f))
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(MaterialTheme.colorScheme.primary)
+                )
+            }
         }
     }
 }
 
 /**
- * Minimal single-series line chart for weekly/monthly progress reports.
+ * Minimal single-series line chart with clear value labels and honest single-session rendering.
  */
 @Composable
 fun MinimalTrendChart(
     values: List<Float>,
+    unitSuffix: String = "",
     modifier: Modifier = Modifier,
     lineColor: Color = MaterialTheme.colorScheme.primary
 ) {
+    if (values.isEmpty()) return
+    val fmt: (Float) -> String = { v ->
+        if (v % 1f == 0f || v >= 10f) "${v.toInt()}$unitSuffix" else "${"%.1f".format(v)}$unitSuffix"
+    }
+
+    if (values.size == 1) {
+        Column(
+            modifier = modifier.fillMaxWidth().padding(vertical = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(16.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(lineColor)
+            )
+            Text(
+                text = fmt(values.first()),
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = "Complete 1 more session to unlock your trend",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        return
+    }
+
+    val minVal = values.minOrNull() ?: 0f
+    val maxVal = values.maxOrNull() ?: 1f
+    val range = max(0.01f, maxVal - minVal)
     val gridColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
-    Canvas(modifier = modifier.fillMaxWidth().height(120.dp)) {
-        // Subtle 2 horizontal guide lines
-        drawLine(gridColor, Offset(0f, size.height * 0.2f), Offset(size.width, size.height * 0.2f), strokeWidth = 1f)
-        drawLine(gridColor, Offset(0f, size.height * 0.8f), Offset(size.width, size.height * 0.8f), strokeWidth = 1f)
 
-        if (values.isEmpty()) return@Canvas
-        val minVal = values.minOrNull() ?: 0f
-        val maxVal = values.maxOrNull() ?: 1f
-        val range = max(0.01f, maxVal - minVal)
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "High ${fmt(maxVal)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "Latest ${fmt(values.last())}",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = lineColor
+            )
+        }
+        Canvas(modifier = Modifier.fillMaxWidth().height(110.dp)) {
+            drawLine(gridColor, Offset(0f, size.height * 0.15f), Offset(size.width, size.height * 0.15f), strokeWidth = 1f)
+            drawLine(gridColor, Offset(0f, size.height * 0.85f), Offset(size.width, size.height * 0.85f), strokeWidth = 1f)
 
-        val points = if (values.size == 1) {
-            listOf(Offset(size.width * 0.2f, size.height * 0.5f), Offset(size.width * 0.8f, size.height * 0.5f))
-        } else {
-            values.mapIndexed { idx, v ->
-                val x = (idx.toFloat() / (values.size - 1)) * size.width
+            val padX = 10.dp.toPx()
+            val usableW = max(1f, size.width - padX * 2)
+            val points = values.mapIndexed { idx, v ->
+                val x = padX + (idx.toFloat() / (values.size - 1)) * usableW
                 val normalized = (v - minVal) / range
-                val y = size.height * 0.8f - normalized * (size.height * 0.6f)
+                val y = size.height * 0.85f - normalized * (size.height * 0.70f)
                 Offset(x, y)
             }
-        }
 
-        val path = Path().apply {
-            moveTo(points.first().x, points.first().y)
-            for (i in 1 until points.size) lineTo(points[i].x, points[i].y)
+            val path = Path().apply {
+                moveTo(points.first().x, points.first().y)
+                for (i in 1 until points.size) lineTo(points[i].x, points[i].y)
+            }
+            drawPath(path, color = lineColor, style = Stroke(width = 3.5.dp.toPx(), cap = StrokeCap.Round))
+            points.forEach { pt ->
+                drawCircle(color = lineColor, radius = 4.5.dp.toPx(), center = pt)
+            }
         }
-        drawPath(path, color = lineColor, style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round))
-        points.forEach { pt ->
-            drawCircle(color = lineColor, radius = 4.5.dp.toPx(), center = pt)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "Low ${fmt(minVal)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "${values.size} sessions",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

@@ -163,7 +163,7 @@ object ProgressBackupManager {
             reminderMinute = sObj.optInt("reminderMinute", 0).coerceIn(0, 59),
             calibrationCompleted = sObj.optBoolean("calibrationCompleted", false),
             calibrationSessionsCompleted = sObj.optInt("calibrationSessionsCompleted", 0),
-            preferredDuration = SessionDuration.fromMinutes(sObj.optInt("preferredDuration", 5)),
+            preferredDuration = SessionDuration.fromMinutes(sObj.optInt("preferredDuration", 10)),
             preferredVoiceName = sObj.optString("preferredVoiceName").takeIf { it.isNotBlank() }
         )
 

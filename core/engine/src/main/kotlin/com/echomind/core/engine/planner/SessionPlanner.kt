@@ -16,9 +16,10 @@ import java.util.UUID
 import kotlin.random.Random
 
 /**
- * Dynamically builds balanced 10 / 15 / 20-minute interleaved sessions
- * targeting the user's weakest domain, rotating cognitive drills,
- * and inserting mid-session breath resets on 15 & 20-minute workouts.
+ * Scientific interleaved session planner:
+ * - Main sessions (10 / 15 / 20 min) ALWAYS cover all 6 skill domains every session.
+ * - Quick Refresh (5 min) targets the 3 most overdue / least-practiced skills + a short focus check.
+ * - Deeper 15 & 20 min workouts add extra focus blocks, mid-session breath resets, and extra recall depth.
  */
 class SessionPlanner(
     private val registry: DrillRegistry,
@@ -36,7 +37,8 @@ class SessionPlanner(
         val recentIds = mutableSetOf<String>()
         var trialCounter = 0
 
-        val weakest = adaptive.weakestDomain(profiles)
+        val prioritized = adaptive.prioritizedDomains(profiles)
+        val weakest = prioritized.first()
         val wmRating = profiles[SkillDomain.WORKING_MEMORY]?.rating ?: 3.0f
         val cognitiveRotation = buildList {
             add(DrillType.FILTER_FREEZE)
@@ -48,11 +50,17 @@ class SessionPlanner(
             }
         }.shuffled(rng)
 
-        fun nextPrompts(type: DrillType, targetSeconds: Int): List<DrillPrompt> {
+        fun nextPrompts(
+            type: DrillType,
+            targetSeconds: Int,
+            overrideCount: Int? = null,
+            forceDomain: SkillDomain? = null
+        ): List<DrillPrompt> {
             val module = registry.get(type) ?: return emptyList()
-            val count = (targetSeconds / module.estimatedDurationSec).coerceAtLeast(1)
+            val count = overrideCount ?: (targetSeconds / module.estimatedDurationSec).coerceAtLeast(1)
             return List(count) {
-                val rating = profiles[module.primaryDomain]?.rating ?: 3.0f
+                val targetDomain = forceDomain ?: module.primaryDomain
+                val rating = profiles[targetDomain]?.rating ?: 3.0f
                 val ctx = DrillContext(
                     domainRating = rating,
                     speechRate = adaptive.recommendedSpeechRate(rating, userSpeechSpeed),
@@ -62,39 +70,67 @@ class SessionPlanner(
                     dueVaultNotes = dueVaultNotes
                 )
                 val prompt = module.generatePrompt(ctx)
-                recentIds.add(prompt.id)
-                prompt
+                val adjustedPrompt = if (forceDomain != null && prompt.domain != forceDomain) {
+                    prompt.copy(domain = forceDomain)
+                } else prompt
+                recentIds.add(adjustedPrompt.id)
+                adjustedPrompt
             }
+        }
+
+        fun sequentialPrompt(targetSeconds: Int, count: Int = 1): List<DrillPrompt> {
+            // Mix Sound Palace (spatial anchors) and backward Echo Span for true sequential variety
+            val usePalace = rng.nextBoolean()
+            val type = if (usePalace) DrillType.SOUND_PALACE else DrillType.ECHO_SPAN
+            return nextPrompts(type, targetSeconds, overrideCount = count, forceDomain = SkillDomain.SEQUENTIAL_ORDER)
         }
 
         val blocks = mutableListOf<PlannedBlock>()
 
         when (duration) {
             SessionDuration.FIVE -> {
-                blocks += PlannedBlock("Warm-Up", 60, nextPrompts(DrillType.ECHO_SPAN, 60))
-                blocks += PlannedBlock("Focus Area", 90, nextPrompts(primaryDrillFor(weakest), 90))
-                blocks += PlannedBlock("Cognitive Agility", 60, nextPrompts(cognitiveRotation[0], 60))
-                val recallDrill = if (rng.nextBoolean()) DrillType.STORY_WEAVE else DrillType.MEET_AND_GREET
-                blocks += PlannedBlock("Delayed Recall", 60, nextPrompts(recallDrill, 60))
-                val finishType = if (dueVaultNotes.isNotEmpty()) DrillType.VAULT_RECALL else DrillType.QUICK_CALL
-                blocks += PlannedBlock("Quick Finish", 30, nextPrompts(finishType, 30).map { it.copy(isOptionalFiller = true) })
+                // Quick Refresh: intentionally targets the 3 most overdue / unpracticed skills + 1 agility finish (300s)
+                val top3 = prioritized.take(3)
+                top3.forEachIndexed { idx, domain ->
+                    val prompts = when (domain) {
+                        SkillDomain.SEQUENTIAL_ORDER -> sequentialPrompt(80, count = 1)
+                        else -> nextPrompts(primaryDrillFor(domain), 80, overrideCount = 1, forceDomain = domain)
+                    }
+                    blocks += PlannedBlock(
+                        blockName = if (idx == 0) "Quick Priority" else "Quick Refresh",
+                        targetSeconds = 80,
+                        prompts = prompts
+                    )
+                }
+                blocks += PlannedBlock(
+                    blockName = "Quick Wrap",
+                    targetSeconds = 60,
+                    prompts = nextPrompts(cognitiveRotation[0], 60, overrideCount = 2).map { it.copy(isOptionalFiller = true) }
+                )
             }
 
             SessionDuration.TEN -> {
-                blocks += PlannedBlock("Warm-Up", 90, nextPrompts(DrillType.ECHO_SPAN, 90))
-                blocks += PlannedBlock("Focus Area", 150, nextPrompts(primaryDrillFor(weakest), 150))
-                blocks += PlannedBlock("Cognitive Agility", 120, nextPrompts(cognitiveRotation[0], 120))
+                // Main 10-min session: GUARANTEED coverage of all 6 skill domains every session (600s)
+                blocks += PlannedBlock("Working Memory", 80, nextPrompts(DrillType.ECHO_SPAN, 80, overrideCount = 2, forceDomain = SkillDomain.WORKING_MEMORY))
+                blocks += PlannedBlock("Sequential Order", 75, sequentialPrompt(75, count = 1))
+                blocks += PlannedBlock("Chunking & Numbers", 75, nextPrompts(DrillType.CHUNK_QUEST, 75, overrideCount = 2))
+                blocks += PlannedBlock("Focus & Flexibility", 100, nextPrompts(cognitiveRotation[0], 100, overrideCount = 2))
                 val recallDrill = if (rng.nextBoolean()) DrillType.STORY_WEAVE else DrillType.MEET_AND_GREET
-                blocks += PlannedBlock("Delayed Recall", 120, nextPrompts(recallDrill, 120))
-                val tailType = if (dueVaultNotes.isNotEmpty()) DrillType.VAULT_RECALL else DrillType.CATEGORY_BLITZ
-                blocks += PlannedBlock("Vault & Fluency", 60, nextPrompts(tailType, 60).map { it.copy(isOptionalFiller = true) })
-                blocks += PlannedBlock("Quick Check", 60, nextPrompts(cognitiveRotation[1], 60).map { it.copy(isOptionalFiller = true) })
+                blocks += PlannedBlock("Delayed Recall", 115, nextPrompts(recallDrill, 115, overrideCount = 2))
+                blocks += PlannedBlock("Verbal Fluency", 80, nextPrompts(DrillType.CATEGORY_BLITZ, 80, overrideCount = 1))
+                val bonusType = if (dueVaultNotes.isNotEmpty()) DrillType.VAULT_RECALL else primaryDrillFor(weakest)
+                blocks += PlannedBlock(
+                    blockName = if (dueVaultNotes.isNotEmpty()) "Recall Vault" else "Targeted Finish",
+                    targetSeconds = 75,
+                    prompts = nextPrompts(bonusType, 75, overrideCount = 1).map { it.copy(isOptionalFiller = true) }
+                )
             }
 
             SessionDuration.FIFTEEN -> {
-                blocks += PlannedBlock("Warm-Up", 120, nextPrompts(DrillType.ECHO_SPAN, 120))
-                blocks += PlannedBlock("Focus Area", 210, nextPrompts(primaryDrillFor(weakest), 210))
-                blocks += PlannedBlock("Cognitive Agility", 180, nextPrompts(cognitiveRotation[0], 180))
+                // Main 15-min session: all 6 skills + deeper weakest-domain block + breath reset (900s)
+                blocks += PlannedBlock("Working Memory", 100, nextPrompts(DrillType.ECHO_SPAN, 100, overrideCount = 2, forceDomain = SkillDomain.WORKING_MEMORY))
+                blocks += PlannedBlock("Chunking & Numbers", 100, nextPrompts(DrillType.CHUNK_QUEST, 100, overrideCount = 2))
+                blocks += PlannedBlock("Focus & Flexibility", 130, nextPrompts(cognitiveRotation[0], 130, overrideCount = 3))
                 blocks += PlannedBlock(
                     blockName = "Reset Breath",
                     targetSeconds = 20,
@@ -102,18 +138,21 @@ class SessionPlanner(
                     isResetBreak = true,
                     breakMessage = "Halfway there. Relax your shoulders and take one slow breath."
                 )
+                blocks += PlannedBlock("Sequential Order", 100, sequentialPrompt(100, count = 2))
                 val recallDrill = if (rng.nextBoolean()) DrillType.STORY_WEAVE else DrillType.MEET_AND_GREET
-                blocks += PlannedBlock("Delayed Recall", 180, nextPrompts(recallDrill, 180))
-                val tailType = if (dueVaultNotes.isNotEmpty()) DrillType.VAULT_RECALL else DrillType.SOUND_PALACE
-                blocks += PlannedBlock("Spatial & Vault", 120, nextPrompts(tailType, 120))
-                blocks += PlannedBlock("Verbal Fluency", 70, nextPrompts(DrillType.CATEGORY_BLITZ, 70).map { it.copy(isOptionalFiller = true) })
+                blocks += PlannedBlock("Delayed Recall", 160, nextPrompts(recallDrill, 160, overrideCount = 2))
+                blocks += PlannedBlock("Verbal Fluency", 95, nextPrompts(DrillType.CATEGORY_BLITZ, 95, overrideCount = 2))
+                val focusDrill = if (dueVaultNotes.isNotEmpty()) DrillType.VAULT_RECALL else primaryDrillFor(weakest)
+                blocks += PlannedBlock("Focus Area", 120, nextPrompts(focusDrill, 120, overrideCount = 2).map { it.copy(isOptionalFiller = true) })
+                blocks += PlannedBlock("Quick Check", 75, nextPrompts(cognitiveRotation[1], 75, overrideCount = 2).map { it.copy(isOptionalFiller = true) })
             }
 
             SessionDuration.TWENTY -> {
-                blocks += PlannedBlock("Warm-Up", 150, nextPrompts(DrillType.ECHO_SPAN, 150))
-                blocks += PlannedBlock("Focus Area", 270, nextPrompts(primaryDrillFor(weakest), 270))
-                blocks += PlannedBlock("Cognitive Agility I", 150, nextPrompts(cognitiveRotation[0], 150))
-                blocks += PlannedBlock("Cognitive Agility II", 90, nextPrompts(cognitiveRotation[1], 90))
+                // Main 20-min session: all 6 skills deeply trained + double agility + breath reset + dual recall (1200s)
+                blocks += PlannedBlock("Working Memory", 125, nextPrompts(DrillType.ECHO_SPAN, 125, overrideCount = 3, forceDomain = SkillDomain.WORKING_MEMORY))
+                blocks += PlannedBlock("Chunking & Numbers", 125, nextPrompts(DrillType.CHUNK_QUEST, 125, overrideCount = 3))
+                blocks += PlannedBlock("Focus & Agility I", 125, nextPrompts(cognitiveRotation[0], 125, overrideCount = 3))
+                blocks += PlannedBlock("Focus & Agility II", 95, nextPrompts(cognitiveRotation[1], 95, overrideCount = 2))
                 blocks += PlannedBlock(
                     blockName = "Mid-Session Reset",
                     targetSeconds = 30,
@@ -121,12 +160,13 @@ class SessionPlanner(
                     isResetBreak = true,
                     breakMessage = "Pause for thirty seconds. Unclench your jaw, breathe out slowly, and reset."
                 )
-                blocks += PlannedBlock("Delayed Recall", 150, nextPrompts(DrillType.STORY_WEAVE, 150))
-                blocks += PlannedBlock("Meet & Greet", 90, nextPrompts(DrillType.MEET_AND_GREET, 90))
-                blocks += PlannedBlock("Sound Palace", 120, nextPrompts(DrillType.SOUND_PALACE, 120))
-                val vaultOrBlitz = if (dueVaultNotes.isNotEmpty()) DrillType.VAULT_RECALL else DrillType.CATEGORY_BLITZ
-                blocks += PlannedBlock("Vault & Fluency", 120, nextPrompts(vaultOrBlitz, 120).map { it.copy(isOptionalFiller = true) })
-                blocks += PlannedBlock("Speed Finish", 30, nextPrompts(DrillType.QUICK_CALL, 30).map { it.copy(isOptionalFiller = true) })
+                blocks += PlannedBlock("Sequential Order", 125, sequentialPrompt(125, count = 2))
+                blocks += PlannedBlock("Delayed Recall", 155, nextPrompts(DrillType.STORY_WEAVE, 155, overrideCount = 2))
+                blocks += PlannedBlock("Meet & Greet", 95, nextPrompts(DrillType.MEET_AND_GREET, 95, overrideCount = 2))
+                blocks += PlannedBlock("Verbal Fluency", 120, nextPrompts(DrillType.CATEGORY_BLITZ, 120, overrideCount = 2))
+                val tailType = if (dueVaultNotes.isNotEmpty()) DrillType.VAULT_RECALL else primaryDrillFor(weakest)
+                blocks += PlannedBlock("Focus & Vault", 145, nextPrompts(tailType, 145, overrideCount = 2).map { it.copy(isOptionalFiller = true) })
+                blocks += PlannedBlock("Speed Finish", 60, nextPrompts(DrillType.QUICK_CALL, 60, overrideCount = 2).map { it.copy(isOptionalFiller = true) })
             }
         }
 
@@ -173,8 +213,9 @@ class SessionPlanner(
             orderedMatters = false,
             speechRate = speechRate.coerceIn(0.85f, 1.25f),
             coachingHint = "Re-linking details after other tasks locks them into long-term memory.",
-            maxListenMs = 10_000L,
-            isDelayedCallback = true
+            maxListenMs = 14_000L,
+            isDelayedCallback = true,
+            difficultyLevel = storyPrompt.difficultyLevel
         )
 
         val last = blocks.last()
@@ -213,7 +254,7 @@ class SessionPlanner(
             plannedDuration = SessionDuration.TEN,
             blocks = blocks,
             totalEstimatedSec = blocks.sumOf { it.targetSeconds },
-            coachTip = "EchoMind calibrated your starting levels automatically — each session will now adapt as you grow.",
+            coachTip = "EchoMind calibrated your starting pace automatically — each session will adapt smoothly as you grow.",
             isCalibrationSession = true
         )
     }
@@ -238,7 +279,7 @@ class SessionPlanner(
 
     private fun primaryDrillFor(domain: SkillDomain): DrillType = when (domain) {
         SkillDomain.WORKING_MEMORY -> DrillType.ECHO_SPAN
-        SkillDomain.SEQUENTIAL_ORDER -> DrillType.ECHO_SPAN
+        SkillDomain.SEQUENTIAL_ORDER -> DrillType.SOUND_PALACE
         SkillDomain.DELAYED_RECALL -> DrillType.STORY_WEAVE
         SkillDomain.CHUNKING_NUMBERS -> DrillType.CHUNK_QUEST
         SkillDomain.VERBAL_FLUENCY -> DrillType.CATEGORY_BLITZ

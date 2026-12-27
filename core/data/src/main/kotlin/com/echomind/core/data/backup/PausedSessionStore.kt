@@ -114,7 +114,7 @@ class PausedSessionStore(context: Context) {
         }
 
         private fun decodePlan(o: JSONObject): SessionPlan {
-            val dur = SessionDuration.fromMinutes(o.optInt("durationMin", 5))
+            val dur = SessionDuration.fromMinutes(o.optInt("durationMin", 10))
             val blocksArr = o.optJSONArray("blocks") ?: JSONArray()
             val blocks = buildList {
                 for (i in 0 until blocksArr.length()) {

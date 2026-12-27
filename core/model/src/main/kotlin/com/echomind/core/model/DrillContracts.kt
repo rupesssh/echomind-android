@@ -37,8 +37,18 @@ data class DrillPrompt(
     val vaultNoteId: String? = null,
     val spatialCues: List<SpatialAnchor> = emptyList(),
     val isDelayedCallback: Boolean = false,
-    val isOptionalFiller: Boolean = false
+    val isOptionalFiller: Boolean = false,
+    val difficultyLevel: Float = 3.0f
 )
+
+/**
+ * Swappable semantic similarity contract.
+ * Phase 1 uses lightweight deterministic rules (0 MB, 100% offline).
+ * A quantized on-device embedding model can plug in here later without changing drills.
+ */
+interface SemanticMatcher {
+    fun similarity(expectedPhrase: String, actualTranscript: String): Float
+}
 
 data class DrillGradeResult(
     val score: Float,

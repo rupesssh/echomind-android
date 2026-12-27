@@ -50,7 +50,7 @@ import kotlinx.coroutines.flow.stateIn
 import javax.inject.Inject
 
 data class HomeUiState(
-    val selectedDuration: SessionDuration = SessionDuration.FIVE,
+    val selectedDuration: SessionDuration = SessionDuration.TEN,
     val streakDays: Int = 0,
     val sessionCount: Int = 0,
     val pausedSession: SavedSessionSnapshot? = null
@@ -228,7 +228,11 @@ fun HomeScreen(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = "${state.selectedDuration.label} session",
+                        text = if (state.selectedDuration.isQuickRefresh) {
+                            "5 min quick refresh"
+                        } else {
+                            "${state.selectedDuration.minutes} min main session"
+                        },
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

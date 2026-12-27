@@ -24,7 +24,9 @@ class SessionTimeGovernor(
 
         val target = targetDuration.totalSeconds
         val overBudget = elapsedActiveSec >= (target - toleranceSec)
-        if (overBudget) return true
+        if (overBudget && prompt.isOptionalFiller) return true
+        // Hard safety cap so sessions never run way past target (+60s max)
+        if (elapsedActiveSec >= target + 60L) return true
 
         // Trim optional filler prompts if running heavily behind schedule
         val remainingBudget = target - elapsedActiveSec

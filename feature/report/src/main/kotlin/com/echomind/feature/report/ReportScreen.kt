@@ -15,6 +15,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -36,6 +37,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import com.echomind.core.data.repository.EchoMindRepository
 import com.echomind.core.engine.analytics.InsightGenerator
+import com.echomind.core.model.BenchmarkSnapshot
+import com.echomind.core.model.ErrorType
 import com.echomind.core.model.GameSession
 import com.echomind.core.model.SerialPositionStats
 import com.echomind.core.model.SkillDomain
@@ -56,21 +59,35 @@ enum class ReportRange(val label: String, val days: Int?) {
     ALL("All", null)
 }
 
-enum class MetricMode(val label: String) {
-    ACCURACY("Accuracy"),
-    SPEED("Speed"),
-    SPAN("Span")
+enum class MetricMode(val label: String, val unitSuffix: String) {
+    SCORE("Score", ""),
+    ACCURACY("Accuracy", "%"),
+    SPEED("Speed", "s"),
+    SPAN("Span", "")
 }
 
 data class DomainProgressRow(
     val domain: SkillDomain,
-    val currentAccuracy: Float,
-    val deltaPct: Int?
+    val currentAccuracy: Float?,
+    val deltaPct: Int?,
+    val attemptCount: Int
+)
+
+data class SessionMasteryPoint(
+    val sessionId: String,
+    val startedAt: Long,
+    val masteryIndex: Int,
+    val avgAccuracyPct: Float,
+    val avgLatencySec: Float,
+    val longestSpan: Int
 )
 
 data class ProgressComparison(
     val label: String,
-    val accuracyDeltaPct: Int,
+    val masteryBefore: Int,
+    val masteryAfter: Int,
+    val sharedSkillBeforePct: Int?,
+    val sharedSkillAfterPct: Int?,
     val speedDeltaSec: Float,
     val spanDelta: Int
 )
@@ -78,10 +95,12 @@ data class ProgressComparison(
 data class ReportUiState(
     val domainRows: List<DomainProgressRow> = emptyList(),
     val sessions: List<GameSession> = emptyList(),
+    val chartPoints: List<SessionMasteryPoint> = emptyList(),
+    val benchmarks: List<BenchmarkSnapshot> = emptyList(),
     val latestSession: GameSession? = null,
     val serialStats: SerialPositionStats = SerialPositionStats(),
     val comparison: ProgressComparison? = null,
-    val totalMinutes: Int = 0,
+    val totalDurationSec: Int = 0,
     val streakDays: Int = 0,
     val calibrationPct: Int? = null
 )
@@ -94,20 +113,34 @@ class ReportViewModel @Inject constructor(
 
     val uiState: StateFlow<ReportUiState> = combine(
         repository.sessions,
-        repository.attempts
-    ) { sessions, attempts ->
+        repository.attempts,
+        repository.domainProfiles
+    ) { sessions, attempts, profiles ->
         val sortedSessions = sessions.sortedBy { it.startedAt }
+        val attemptsBySession = attempts.groupBy { it.sessionId }
         val serial = insightGenerator.computeSerialPosition(attempts)
-        val cal = insightGenerator.computeCalibrationScore(attempts)
-        val totalMin = sessions.sumOf { it.actualDurationSec } / 60
+        val cal = insightGenerator.computeCalibrationScore(attempts, enforceMinSamples = true)
+        val totalSec = sessions.sumOf { it.actualDurationSec }
 
-        // Compute pure accuracy-based progress & early-vs-recent delta per domain (no "Level" jargon!)
+        val chartPoints = sortedSessions.map { s ->
+            val sAtt = attemptsBySession[s.id].orEmpty()
+            SessionMasteryPoint(
+                sessionId = s.id,
+                startedAt = s.startedAt,
+                masteryIndex = insightGenerator.computeSessionMasteryIndex(s, sAtt),
+                avgAccuracyPct = s.avgAccuracy * 100f,
+                avgLatencySec = (s.avgLatencyMs / 1000f).coerceAtLeast(0.1f),
+                longestSpan = s.longestSpan
+            )
+        }
+
+        // Honest per-domain rows: null accuracy when unpracticed (no fake 0%!)
         val domainRows = SkillDomain.entries.map { domain ->
             val domAttempts = attempts
-                .filter { it.domain == domain }
+                .filter { it.domain == domain && (it.userOverrodeCorrect || it.errorType != ErrorType.ASR_UNCERTAIN) }
                 .sortedBy { it.timestamp }
             if (domAttempts.isEmpty()) {
-                DomainProgressRow(domain, 0f, null)
+                DomainProgressRow(domain, currentAccuracy = null, deltaPct = null, attemptCount = 0)
             } else {
                 val overall = domAttempts.map { if (it.userOverrodeCorrect) 1f else it.score }.average().toFloat()
                 val delta = if (domAttempts.size >= 4) {
@@ -116,29 +149,45 @@ class ReportViewModel @Inject constructor(
                     val recent = domAttempts.drop(split).map { if (it.userOverrodeCorrect) 1f else it.score }.average()
                     ((recent - early) * 100).toInt()
                 } else null
-                DomainProgressRow(domain, overall, delta)
+                DomainProgressRow(domain, overall, delta, attemptCount = domAttempts.size)
             }
         }
 
-        // Compute overall progress comparison: First Half vs Recent Half (or Day 1 vs Latest)
+        // Fair comparison: difficulty-adjusted Mastery Index + same-skill accuracy comparison
         val comparison = if (sortedSessions.size >= 2) {
             val split = (sortedSessions.size / 2).coerceAtLeast(1)
             val earlier = sortedSessions.take(split)
             val recent = sortedSessions.takeLast(split)
-            val accDelta = ((recent.map { it.avgAccuracy }.average() - earlier.map { it.avgAccuracy }.average()) * 100).toInt()
+            val earlierPts = chartPoints.take(split)
+            val recentPts = chartPoints.takeLast(split)
+            val earlierAtt = earlier.flatMap { attemptsBySession[it.id].orEmpty() }
+            val recentAtt = recent.flatMap { attemptsBySession[it.id].orEmpty() }
+            val shared = insightGenerator.computeSharedDomainComparison(earlierAtt, recentAtt)
             val speedDelta = ((recent.map { it.avgLatencyMs }.average() - earlier.map { it.avgLatencyMs }.average()) / 1000.0).toFloat()
-            val spanDelta = (recent.maxOf { it.longestSpan } - earlier.maxOf { it.longestSpan })
+            val spanDelta = recent.maxOf { it.longestSpan } - earlier.maxOf { it.longestSpan }
             val label = if (sortedSessions.size >= 6) "Recent vs Earlier Sessions" else "Latest vs First Session"
-            ProgressComparison(label, accDelta, speedDelta, spanDelta)
+            ProgressComparison(
+                label = label,
+                masteryBefore = earlierPts.map { it.masteryIndex }.average().toInt(),
+                masteryAfter = recentPts.map { it.masteryIndex }.average().toInt(),
+                sharedSkillBeforePct = shared?.first,
+                sharedSkillAfterPct = shared?.second,
+                speedDeltaSec = speedDelta,
+                spanDelta = spanDelta
+            )
         } else null
+
+        val benchmarks = insightGenerator.computeBenchmarks(sortedSessions, profiles, attempts)
 
         ReportUiState(
             domainRows = domainRows,
             sessions = sortedSessions,
+            chartPoints = chartPoints,
+            benchmarks = benchmarks,
             latestSession = sortedSessions.lastOrNull(),
             serialStats = serial,
             comparison = comparison,
-            totalMinutes = totalMin,
+            totalDurationSec = totalSec,
             streakDays = insightGenerator.computeStreakDays(sessions),
             calibrationPct = cal?.let { (it * 100).toInt() }
         )
@@ -152,20 +201,32 @@ fun ReportScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     var range by remember { mutableStateOf(ReportRange.MONTH) }
-    var metric by remember { mutableStateOf(MetricMode.ACCURACY) }
+    var metric by remember { mutableStateOf(MetricMode.SCORE) }
 
     val now = remember { System.currentTimeMillis() }
-    val filteredSessions = remember(state.sessions, range) {
-        val days = range.days ?: return@remember state.sessions
+    val filteredPoints = remember(state.chartPoints, range) {
+        val days = range.days ?: return@remember state.chartPoints
         val cutoff = now - days * 86_400_000L
-        state.sessions.filter { it.startedAt >= cutoff }
+        state.chartPoints.filter { it.startedAt >= cutoff }
     }
 
-    val chartValues = remember(filteredSessions, metric) {
+    val chartValues = remember(filteredPoints, metric) {
         when (metric) {
-            MetricMode.ACCURACY -> filteredSessions.map { it.avgAccuracy * 100f }
-            MetricMode.SPEED -> filteredSessions.map { (it.avgLatencyMs / 1000f).coerceAtLeast(0.1f) }
-            MetricMode.SPAN -> filteredSessions.map { it.longestSpan.toFloat() }
+            MetricMode.SCORE -> filteredPoints.map { it.masteryIndex.toFloat() }
+            MetricMode.ACCURACY -> filteredPoints.map { it.avgAccuracyPct }
+            MetricMode.SPEED -> filteredPoints.map { it.avgLatencySec }
+            MetricMode.SPAN -> filteredPoints.map { it.longestSpan.toFloat() }
+        }
+    }
+
+    val durationLabel = remember(state.totalDurationSec) {
+        val mins = state.totalDurationSec / 60
+        val secs = state.totalDurationSec % 60
+        when {
+            state.totalDurationSec == 0 -> "0m"
+            mins < 10 && secs > 0 -> "${mins}m ${secs}s"
+            secs >= 30 -> "${mins + 1}m"
+            else -> "${mins}m"
         }
     }
 
@@ -197,7 +258,7 @@ fun ReportScreen(
                         ReportExporter.shareSummaryCard(
                             context = context,
                             sessionsCount = state.sessions.size,
-                            totalMinutes = state.totalMinutes,
+                            totalMinutes = ((state.totalDurationSec + 30) / 60).coerceAtLeast(1),
                             streakDays = state.streakDays,
                             insightText = state.latestSession?.insightText ?: "Steady daily recall builds lasting memory.",
                             domainRows = state.domainRows
@@ -217,13 +278,13 @@ fun ReportScreen(
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             StatCard("Sessions", "${state.sessions.size}", Modifier.weight(1f))
-            StatCard("Minutes", "${state.totalMinutes}", Modifier.weight(1f))
+            StatCard("Practice", durationLabel, Modifier.weight(1f))
             StatCard("Streak", "${state.streakDays}d", Modifier.weight(1f))
         }
 
         Spacer(Modifier.height(16.dp))
 
-        // Progress Comparison Card (replaces any "Level" talk!)
+        // Fair Progress Comparison Card (Before -> Now, adjusted for difficulty & shared skills)
         state.comparison?.let { comp ->
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -235,25 +296,42 @@ fun ReportScreen(
                         text = comp.label,
                         style = MaterialTheme.typography.titleMedium
                     )
-                    Spacer(Modifier.height(14.dp))
+                    Text(
+                        text = "Adjusted for challenge & shared skills",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(12.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        val accSign = if (comp.accuracyDeltaPct > 0) "+" else ""
+                        val mDelta = comp.masteryAfter - comp.masteryBefore
+                        val mSign = if (mDelta > 0) "+" else ""
                         ComparisonPill(
-                            label = "Accuracy",
-                            value = "$accSign${comp.accuracyDeltaPct}%",
-                            positive = comp.accuracyDeltaPct >= 0,
+                            label = "Score (${comp.masteryBefore}→${comp.masteryAfter})",
+                            value = "$mSign$mDelta",
+                            positive = mDelta >= 0,
                             modifier = Modifier.weight(1f)
                         )
-                        val spdSign = if (comp.speedDeltaSec > 0f) "+" else ""
-                        ComparisonPill(
-                            label = "Speed",
-                            value = "$spdSign${"%.1f".format(comp.speedDeltaSec)}s",
-                            positive = comp.speedDeltaSec <= 0f,
-                            modifier = Modifier.weight(1f)
-                        )
+                        if (comp.sharedSkillBeforePct != null && comp.sharedSkillAfterPct != null) {
+                            val sDelta = comp.sharedSkillAfterPct - comp.sharedSkillBeforePct
+                            val sSign = if (sDelta > 0) "+" else ""
+                            ComparisonPill(
+                                label = "Same skills",
+                                value = "$sSign$sDelta%",
+                                positive = sDelta >= 0,
+                                modifier = Modifier.weight(1f)
+                            )
+                        } else {
+                            val spdSign = if (comp.speedDeltaSec > 0f) "+" else ""
+                            ComparisonPill(
+                                label = "Speed",
+                                value = "$spdSign${"%.1f".format(comp.speedDeltaSec)}s",
+                                positive = comp.speedDeltaSec <= 0f,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                         val spnSign = if (comp.spanDelta > 0) "+" else ""
                         ComparisonPill(
                             label = "Best Span",
@@ -299,7 +377,7 @@ fun ReportScreen(
             Spacer(Modifier.height(16.dp))
         }
 
-        // Trend chart
+        // Trend chart (with difficulty-adjusted Score + clear labels)
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
@@ -331,7 +409,7 @@ fun ReportScreen(
                         )
                     }
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(8.dp))
                 if (chartValues.isEmpty()) {
                     Text(
                         text = "Complete a session to see your progress curve.",
@@ -340,14 +418,17 @@ fun ReportScreen(
                         modifier = Modifier.padding(vertical = 24.dp)
                     )
                 } else {
-                    MinimalTrendChart(values = chartValues)
+                    MinimalTrendChart(
+                        values = chartValues,
+                        unitSuffix = metric.unitSuffix
+                    )
                 }
             }
         }
 
         Spacer(Modifier.height(16.dp))
 
-        // 6 Skill Domain Progress Bars (percentages + delta, zero "Lv")
+        // 6 Skill Domain Progress Bars (shows "Not tried yet" with empty bar for unpracticed skills!)
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(18.dp),
@@ -362,8 +443,67 @@ fun ReportScreen(
                     DomainProgressBar(
                         label = row.domain.displayName,
                         progressFraction = row.currentAccuracy,
-                        deltaPct = row.deltaPct
+                        deltaPct = row.deltaPct,
+                        attemptCount = row.attemptCount
                     )
+                }
+            }
+        }
+
+        // Visible Benchmarks Card (Day 1 -> Day 14 -> Day 30 / Latest)
+        if (state.benchmarks.isNotEmpty()) {
+            Spacer(Modifier.height(16.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surface
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("Benchmarks", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = "Difficulty-adjusted snapshots across milestones",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    state.benchmarks.forEachIndexed { idx, snap ->
+                        if (idx > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(
+                                    text = snap.label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "Span ${if (snap.maxSpan > 0) snap.maxSpan else "—"} · ${"%.1f".format(snap.avgLatencyMs / 1000f)}s",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    text = "Score ${snap.masteryIndex}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                val drText = snap.delayedRecallScore?.let { "Recall ${(it * 100).toInt()}%" } ?: "Accuracy ${(snap.avgAccuracy * 100).toInt()}%"
+                                Text(
+                                    text = drText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -378,8 +518,9 @@ fun ReportScreen(
                 Column(modifier = Modifier.padding(18.dp)) {
                     Text("Sequence Retention", style = MaterialTheme.typography.titleMedium)
                     Spacer(Modifier.height(4.dp))
+                    val n = state.serialStats.sampleCount
                     Text(
-                        text = "Where recall holds strongest across a list",
+                        text = "Based on $n ${if (n == 1) "list" else "lists"} — where recall holds strongest",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -401,12 +542,13 @@ private fun StatCard(label: String, value: String, modifier: Modifier = Modifier
         color = MaterialTheme.colorScheme.surface
     ) {
         Column(
-            modifier = Modifier.padding(vertical = 16.dp, horizontal = 12.dp),
+            modifier = Modifier.padding(vertical = 16.dp, horizontal = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
                 text = value,
-                style = MaterialTheme.typography.headlineMedium,
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurface
             )
             Spacer(Modifier.height(2.dp))
@@ -432,7 +574,7 @@ private fun ComparisonPill(
         color = MaterialTheme.colorScheme.surfaceVariant
     ) {
         Column(
-            modifier = Modifier.padding(vertical = 12.dp, horizontal = 8.dp),
+            modifier = Modifier.padding(vertical = 12.dp, horizontal = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
@@ -444,7 +586,7 @@ private fun ComparisonPill(
             Spacer(Modifier.height(2.dp))
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }

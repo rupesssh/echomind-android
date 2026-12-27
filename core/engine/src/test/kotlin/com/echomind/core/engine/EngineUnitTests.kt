@@ -141,7 +141,8 @@ class EngineUnitTests {
 
         val good = uncertain.copy(id = "a1", score = 1.0f, asrConfidence = 0.95f, errorType = ErrorType.NONE, latencyMs = 1500L)
         val advanced = adaptive.applyAttempt(start, good)
-        assertTrue(advanced.rating > 5.3f)
+        // Damped micro-step: climbs smoothly without sudden +0.47 jumps
+        assertTrue(advanced.rating in 5.15f..5.35f)
     }
 
     @Test
@@ -156,10 +157,12 @@ class EngineUnitTests {
     }
 
     @Test
-    fun sessionPlannerBuildsTenFifteenTwentyMinutePlansWithResetBreaks() {
+    fun sessionPlannerBuildsMainAllSixSkillsAndQuickRefresh() {
         val registry = DrillRegistry.createDefault(FakeContent, grader, adaptive)
         val planner = SessionPlanner(registry, adaptive, FakeContent)
-        val profiles = SkillDomain.entries.associateWith { DomainProfile(it, rating = 5.0f) }
+        val profiles = SkillDomain.entries.associateWith {
+            DomainProfile(it, rating = 5.0f, totalAttempts = 2, lastUpdatedAt = 1000L)
+        }
 
         val five = planner.buildSession(SessionDuration.FIVE, profiles, emptyList(), seed = 5L)
         val ten = planner.buildSession(SessionDuration.TEN, profiles, emptyList(), seed = 10L)
@@ -174,9 +177,16 @@ class EngineUnitTests {
         assertFalse(ten.blocks.any { it.isResetBreak })
         assertTrue(fifteen.blocks.any { it.isResetBreak })
         assertTrue(twenty.blocks.any { it.isResetBreak })
-        assertTrue(five.allPrompts.last().isDelayedCallback)
-        assertTrue(ten.allPrompts.any { it.askConfidenceCheck })
-        assertEquals(SessionDuration.FIVE, SessionDuration.fromMinutes(null))
+
+        // Main sessions (10/15/20) MUST cover all 6 skill domains every single session
+        assertEquals(SkillDomain.entries.toSet(), ten.allPrompts.map { it.domain }.toSet())
+        assertEquals(SkillDomain.entries.toSet(), fifteen.allPrompts.map { it.domain }.toSet())
+        assertEquals(SkillDomain.entries.toSet(), twenty.allPrompts.map { it.domain }.toSet())
+
+        // Default duration is now 10 min (Main)
+        assertEquals(SessionDuration.TEN, SessionDuration.fromMinutes(null))
+        assertTrue(SessionDuration.FIVE.isQuickRefresh)
+        assertFalse(SessionDuration.TEN.isQuickRefresh)
 
         val cal = planner.buildCalibrationSession(seed = 1L)
         assertTrue(cal.isCalibrationSession)
@@ -184,11 +194,80 @@ class EngineUnitTests {
     }
 
     @Test
-    fun insightGeneratorComputesSerialPositionAndCalibration() {
+    fun quickRefreshPrioritizesUntestedSkillsFirst() {
+        val registry = DrillRegistry.createDefault(FakeContent, grader, adaptive)
+        val planner = SessionPlanner(registry, adaptive, FakeContent)
+        val profiles = SkillDomain.entries.associateWith { d ->
+            if (d == SkillDomain.CHUNKING_NUMBERS || d == SkillDomain.VERBAL_FLUENCY) {
+                DomainProfile(d, rating = 3.0f, totalAttempts = 0, lastUpdatedAt = 0L)
+            } else {
+                DomainProfile(d, rating = 5.0f, totalAttempts = 5, lastUpdatedAt = 10_000L)
+            }
+        }
+        val quick = planner.buildSession(SessionDuration.FIVE, profiles, emptyList(), seed = 42L)
+        val domains = quick.allPrompts.map { it.domain }.toSet()
+        assertTrue(SkillDomain.CHUNKING_NUMBERS in domains)
+        assertTrue(SkillDomain.VERBAL_FLUENCY in domains)
+    }
+
+    @Test
+    fun graderFixesSequenceDoubleCountingAndStoryHomophones() {
+        // Double-counting regression: "apple" repeated once in exact position 0 must NOT score partial credit at index 2!
+        val res = grader.gradeSequence(
+            expectedTokens = listOf("apple", "river", "apple"),
+            transcript = "apple cloud chair",
+            orderedMatters = true,
+            asrConfidence = 0.95f
+        )
+        assertEquals(1.0f, res.itemScores[0], 0.01f)
+        assertEquals(0.0f, res.itemScores[1], 0.01f)
+        assertEquals(0.0f, res.itemScores[2], 0.01f)
+
+        // Story recall: "for" must NOT turn into "4", and semantic synonyms ("navy jacket" ~ "blue coat") earn credit
+        val story = grader.gradeKeywordMatch(
+            expectedKeywords = listOf("blue coat", "train"),
+            transcript = "He left his navy jacket for the metro",
+            synonyms = emptyMap(),
+            asrConfidence = 0.9f,
+            displayAnswer = "blue coat, train"
+        )
+        assertTrue(story.isCorrect)
+        assertTrue(story.score >= 0.95f)
+
+        // Truncated ASR with unknown confidence (0f) is protected as ASR_UNCERTAIN
+        val truncated = grader.gradeKeywordMatch(
+            expectedKeywords = listOf("blue coat", "train", "station"),
+            transcript = "um",
+            synonyms = emptyMap(),
+            asrConfidence = 0f,
+            displayAnswer = "blue coat, train, station"
+        )
+        assertEquals(ErrorType.ASR_UNCERTAIN, truncated.errorType)
+    }
+
+    @Test
+    fun adaptiveCorrelationHelpsUntestedButNeverDragsUpStrugglingSkill() {
+        val start = mapOf(
+            SkillDomain.WORKING_MEMORY to DomainProfile(SkillDomain.WORKING_MEMORY, rating = 4.0f, rollingAccuracy = 0.85f, totalAttempts = 4),
+            SkillDomain.CHUNKING_NUMBERS to DomainProfile(SkillDomain.CHUNKING_NUMBERS, rating = 3.0f, rollingAccuracy = 0.75f, totalAttempts = 0),
+            SkillDomain.DELAYED_RECALL to DomainProfile(SkillDomain.DELAYED_RECALL, rating = 3.0f, rollingAccuracy = 0.35f, totalAttempts = 3)
+        )
+        val end = start.toMutableMap().apply {
+            put(SkillDomain.WORKING_MEMORY, start[SkillDomain.WORKING_MEMORY]!!.copy(rating = 4.6f, rollingAccuracy = 0.92f))
+        }
+        val reconciled = adaptive.reconcileSessionProfiles(start, end, sessionCountAfterThis = 2).associateBy { it.domain }
+        // Untested correlated skill gets a gentle upward nudge
+        assertTrue(reconciled[SkillDomain.CHUNKING_NUMBERS]!!.rating > 3.05f)
+        // Struggling Delayed Recall (35% < 72% guardrail) is NOT dragged up!
+        assertEquals(3.0f, reconciled[SkillDomain.DELAYED_RECALL]!!.rating, 0.001f)
+    }
+
+    @Test
+    fun insightGeneratorComputesSerialPositionCalibrationAndFairComparisons() {
         val attempts = listOf(
-            AttemptRecord("1", "s", "i", SkillDomain.WORKING_MEMORY, DrillType.ECHO_SPAN, "", "", "", 0.6f, 0.9f, 2000L,
+            AttemptRecord("1", "s1", "i", SkillDomain.WORKING_MEMORY, DrillType.ECHO_SPAN, "", "", "", 0.6f, 0.9f, 2000L,
                 itemScores = listOf(1f, 0f, 0f, 1f), confidenceClaim = ConfidenceClaim.SURE),
-            AttemptRecord("2", "s", "i", SkillDomain.WORKING_MEMORY, DrillType.ECHO_SPAN, "", "", "", 0.6f, 0.9f, 2100L,
+            AttemptRecord("2", "s1", "i", SkillDomain.WORKING_MEMORY, DrillType.ECHO_SPAN, "", "", "", 0.6f, 0.9f, 2100L,
                 itemScores = listOf(1f, 0f, 0f, 1f), confidenceClaim = ConfidenceClaim.GUESS)
         )
         val serial = insights.computeSerialPosition(attempts)
@@ -196,9 +275,20 @@ class EngineUnitTests {
         assertEquals(0.0f, serial.middleAccuracy, 0.01f)
         assertEquals(1.0f, serial.endAccuracy, 0.01f)
 
-        val cal = insights.computeCalibrationScore(attempts)
+        // Min sample guardrail returns null when enforceMinSamples=true and <4 rated answers
+        assertEquals(null, insights.computeCalibrationScore(attempts, enforceMinSamples = true))
+        val cal = insights.computeCalibrationScore(attempts, enforceMinSamples = false)
         assertNotNull(cal)
         assertEquals(0.5f, cal!!, 0.01f)
+
+        // Shared-domain comparison ignores newly introduced harder skills
+        val s1 = listOf(AttemptRecord("a", "s1", "i", SkillDomain.DELAYED_RECALL, DrillType.STORY_WEAVE, "", "", "", 0.25f, 0.9f, 2000L))
+        val s2 = listOf(
+            AttemptRecord("b", "s2", "i", SkillDomain.DELAYED_RECALL, DrillType.STORY_WEAVE, "", "", "", 0.40f, 0.9f, 2000L),
+            AttemptRecord("c", "s2", "i", SkillDomain.CHUNKING_NUMBERS, DrillType.CHUNK_QUEST, "", "", "", 0.10f, 0.9f, 2000L)
+        )
+        val shared = insights.computeSharedDomainComparison(s1, s2)
+        assertEquals(25 to 40, shared)
 
         val text = insights.generateSessionInsight(attempts, serial, emptyMap(), cal)
         assertTrue(text.contains("middle"))
@@ -276,7 +366,7 @@ class EngineUnitTests {
         )
         val callback = filler.copy(id = "cb", isOptionalFiller = false, isDelayedCallback = true)
 
-        // Running way over budget -> skips optional filler, keeps delayed callback
+        // Running over budget -> skips optional filler, keeps delayed callback
         assertTrue(governor.shouldSkipPrompt(filler, elapsedActiveSec = 590L, remainingPromptsIncludingCurrent = 4))
         assertFalse(governor.shouldSkipPrompt(callback, elapsedActiveSec = 620L, remainingPromptsIncludingCurrent = 1))
     }

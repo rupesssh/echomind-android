@@ -3,42 +3,122 @@ package com.echomind.core.engine.grader
 import com.echomind.core.model.DrillGradeResult
 import com.echomind.core.model.DrillPrompt
 import com.echomind.core.model.ErrorType
+import com.echomind.core.model.SemanticMatcher
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
 /**
+ * Lightweight offline deterministic SemanticMatcher (0 MB).
+ * Handles morphological stems, common English synonyms, and partial phrase overlap.
+ */
+class RuleBasedSemanticMatcher : SemanticMatcher {
+    private val builtInSynonyms: Map<String, Set<String>> = mapOf(
+        "red" to setOf("crimson", "scarlet", "ruby", "maroon"),
+        "blue" to setOf("navy", "azure", "indigo"),
+        "green" to setOf("emerald", "olive", "lime"),
+        "big" to setOf("large", "huge", "giant", "tall"),
+        "small" to setOf("little", "tiny", "short", "petite"),
+        "coat" to setOf("jacket", "overcoat", "sweater"),
+        "bag" to setOf("pack", "backpack", "purse", "satchel", "tote"),
+        "car" to setOf("auto", "vehicle", "sedan", "cab", "taxi"),
+        "bike" to setOf("bicycle", "cycle"),
+        "house" to setOf("home", "cabin", "cottage", "apartment", "flat"),
+        "shop" to setOf("store", "market", "bakery", "cafe"),
+        "dog" to setOf("puppy", "hound", "pet"),
+        "cat" to setOf("kitten", "feline"),
+        "left" to setOf("forgot", "dropped", "misplaced", "put", "placed"),
+        "bought" to setOf("purchased", "picked", "got", "grabbed"),
+        "doctor" to setOf("physician", "medic", "surgeon", "clinic"),
+        "teacher" to setOf("professor", "tutor", "instructor"),
+        "artist" to setOf("painter", "sculptor", "designer"),
+        "cook" to setOf("chef", "baker"),
+        "train" to setOf("metro", "subway", "rail"),
+        "trip" to setOf("journey", "travel", "visit", "vacation")
+    )
+
+    override fun similarity(expectedPhrase: String, actualTranscript: String): Float {
+        val eWords = expectedPhrase.lowercase().replace(Regex("[^a-z0-9\\s]"), " ")
+            .split(Regex("\\s+")).filter { it.isNotBlank() }
+        val aWords = actualTranscript.lowercase().replace(Regex("[^a-z0-9\\s]"), " ")
+            .split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (eWords.isEmpty() || aWords.isEmpty()) return 0f
+        var matched = 0f
+        for (ew in eWords) {
+            val eStem = stem(ew)
+            val best = if (aWords.any { aw ->
+                    val aStem = stem(aw)
+                    aw == ew || aStem == eStem ||
+                        (builtInSynonyms[eStem]?.contains(aStem) == true) ||
+                        (builtInSynonyms[ew]?.contains(aw) == true) ||
+                        (builtInSynonyms[aStem]?.contains(eStem) == true) ||
+                        (builtInSynonyms[aw]?.contains(ew) == true)
+                }
+            ) 1f else 0f
+            matched += best
+        }
+        return (matched / eWords.size).coerceIn(0f, 1f)
+    }
+
+    fun stem(word: String): String {
+        val w = word.lowercase().trim()
+        if (w.length <= 3) return w
+        return when {
+            w.endsWith("ies") && w.length > 4 -> w.dropLast(3) + "y"
+            w.endsWith("ing") && w.length > 5 -> w.dropLast(3)
+            w.endsWith("ed") && w.length > 4 -> w.dropLast(2)
+            w.endsWith("es") && w.length > 4 -> w.dropLast(2)
+            w.endsWith("s") && !w.endsWith("ss") && w.length > 3 -> w.dropLast(1)
+            else -> w
+        }
+    }
+}
+
+/**
  * 3-tier offline English voice grader:
- * 1. Normalization (strip filler words, map spoken number words <-> digits)
- * 2. Phonetic equivalence (accent-resilient consonant skeleton / Soundex-like code)
- * 3. Bounded Levenshtein fuzzy match + optional synonym map
+ * 1. Context-aware normalization (digit homophones ONLY on numeric drills)
+ * 2. Phonetic equivalence + morphological stemming + semantic hook
+ * 3. Bounded Levenshtein fuzzy match + partial multi-word credit
  */
 class AnswerGrader(
-    private val minConfidenceForPenalty: Float = 0.40f
+    private val minConfidenceForPenalty: Float = 0.40f,
+    private val semanticMatcher: SemanticMatcher = RuleBasedSemanticMatcher()
 ) {
+    private val stemHelper = RuleBasedSemanticMatcher()
+
     private val fillerWords = setOf(
         "um", "uh", "er", "ah", "like", "okay", "ok", "well", "hmm", "so",
         "the", "is", "was", "are", "it", "its", "my", "answer", "said", "please", "repeat"
     )
 
-    private val wordToDigit = mapOf(
-        "zero" to "0", "oh" to "0", "o" to "0",
-        "one" to "1", "won" to "1",
-        "two" to "2", "to" to "2", "too" to "2",
-        "three" to "3", "tree" to "3",
-        "four" to "4", "for" to "4", "fore" to "4",
-        "five" to "5",
-        "six" to "6",
-        "seven" to "7",
-        "eight" to "8", "ate" to "8",
-        "nine" to "9", "niner" to "9",
+    // Safe number words used in any context
+    private val strictWordToDigit = mapOf(
+        "zero" to "0", "one" to "1", "two" to "2", "three" to "3",
+        "four" to "4", "five" to "5", "six" to "6", "seven" to "7",
+        "eight" to "8", "nine" to "9",
         "ten" to "10", "eleven" to "11", "twelve" to "12",
         "thirteen" to "13", "fourteen" to "14", "fifteen" to "15",
         "sixteen" to "16", "seventeen" to "17", "eighteen" to "18", "nineteen" to "19",
         "twenty" to "20", "thirty" to "30", "forty" to "40", "fifty" to "50"
     )
 
-    fun normalizeTokens(raw: String, stripFillers: Boolean = true, expandDigits: Boolean = false): List<String> {
+    // Homophones only enabled when expecting pure digits ("for" -> "4", "to" -> "2", etc.)
+    private val digitHomophones = mapOf(
+        "oh" to "0", "o" to "0",
+        "won" to "1",
+        "to" to "2", "too" to "2",
+        "tree" to "3",
+        "for" to "4", "fore" to "4",
+        "ate" to "8",
+        "niner" to "9"
+    )
+
+    fun normalizeTokens(
+        raw: String,
+        stripFillers: Boolean = true,
+        expandDigits: Boolean = false,
+        allowDigitHomophones: Boolean = expandDigits
+    ): List<String> {
         val cleaned = raw.lowercase()
             .replace(Regex("[^a-z0-9\\s]"), " ")
             .trim()
@@ -47,7 +127,9 @@ class AnswerGrader(
         val result = mutableListOf<String>()
         for (part in cleaned.split(Regex("\\s+"))) {
             if (part.isEmpty()) continue
-            val mapped = wordToDigit[part] ?: part
+            val mapped = strictWordToDigit[part]
+                ?: (if (allowDigitHomophones) digitHomophones[part] else null)
+                ?: part
             if (stripFillers && mapped in fillerWords) continue
             if (expandDigits && mapped.length > 1 && mapped.all { it.isDigit() }) {
                 mapped.forEach { result.add(it.toString()) }
@@ -61,19 +143,32 @@ class AnswerGrader(
     fun tokensMatch(
         expected: String,
         actual: String,
-        synonyms: Map<String, List<String>> = emptyMap()
+        synonyms: Map<String, List<String>> = emptyMap(),
+        allowDigitHomophones: Boolean = false
     ): Boolean {
-        val e = wordToDigit[expected.lowercase()] ?: expected.lowercase().trim()
-        val a = wordToDigit[actual.lowercase()] ?: actual.lowercase().trim()
+        val eRaw = expected.lowercase().trim()
+        val aRaw = actual.lowercase().trim()
+        val e = strictWordToDigit[eRaw] ?: (if (allowDigitHomophones) digitHomophones[eRaw] else null) ?: eRaw
+        val a = strictWordToDigit[aRaw] ?: (if (allowDigitHomophones) digitHomophones[aRaw] else null) ?: aRaw
         if (e == a) return true
 
-        // Check synonyms
+        // Explicit synonym map
         val synList = synonyms[e].orEmpty().map { it.lowercase() }
-        if (a in synList) return true
+        if (a in synList || stemHelper.stem(a) in synList.map { stemHelper.stem(it) }) return true
 
-        // Pure digits require exact match (after homophone normalization like "too" -> "2")
+        // Pure digits require exact match (after homophone normalization if enabled)
         if (e.all { it.isDigit() } || a.all { it.isDigit() }) {
             return e == a
+        }
+
+        // Morphological stem match (plurals / verb tenses)
+        if (e.length >= 4 && a.length >= 4 && stemHelper.stem(e) == stemHelper.stem(a)) {
+            return true
+        }
+
+        // Built-in lightweight semantic synonym match
+        if (semanticMatcher.similarity(e, a) >= 0.9f) {
+            return true
         }
 
         // Phonetic match for words length >= 3
@@ -103,56 +198,63 @@ class AnswerGrader(
         val actual = normalizeTokens(
             raw = transcript,
             stripFillers = true,
-            expandDigits = allDigits
+            expandDigits = allDigits,
+            allowDigitHomophones = allDigits
         )
 
         if (actual.isEmpty()) {
+            val protected = isUncertainAsr(asrConfidence, truncated = asrConfidence <= 0f)
             return DrillGradeResult(
                 score = 0f,
                 isCorrect = false,
-                errorType = ErrorType.OMISSION,
-                feedbackText = "No answer heard. The sequence was ${expectedTokens.joinToString(" ")}.",
+                errorType = if (protected) ErrorType.ASR_UNCERTAIN else ErrorType.OMISSION,
+                feedbackText = if (protected) {
+                    "No clear answer heard — not counted against your progress."
+                } else {
+                    "No answer heard. The sequence was ${expectedTokens.joinToString(" ")}."
+                },
                 itemScores = List(expectedTokens.size) { 0f },
-                lowConfidenceProtected = asrConfidence in 0.01f..minConfidenceForPenalty
+                lowConfidenceProtected = protected
             )
         }
 
         val itemScores = MutableList(expectedTokens.size) { 0f }
         var matchedExactPos = 0
-        val unmatchedActual = actual.toMutableList()
         var foundOutOfOrder = 0
         val matchedExpectedIndices = mutableSetOf<Int>()
+        val usedActualIndices = mutableSetOf<Int>()
 
         if (orderedMatters) {
-            // Check exact index match first
+            // Pass 1: exact index matches (mark BOTH expected and actual indices as consumed!)
             for (i in expectedTokens.indices) {
-                if (i < actual.size && tokensMatch(expectedTokens[i], actual[i], synonyms)) {
+                if (i < actual.size && tokensMatch(expectedTokens[i], actual[i], synonyms, allDigits)) {
                     itemScores[i] = 1f
                     matchedExactPos++
                     matchedExpectedIndices.add(i)
+                    usedActualIndices.add(i)
                 }
             }
-            // Credit partial out-of-order matches for transposition detection
-            val remainingExpected = expectedTokens.indices.filter { it !in matchedExpectedIndices }
-            for (i in remainingExpected) {
-                val matchIdx = unmatchedActual.indexOfFirst { tok ->
-                    tokensMatch(expectedTokens[i], tok, synonyms)
+            // Pass 2: partial out-of-order matches strictly from UNUSED actual tokens (fixes double-counting!)
+            for (i in expectedTokens.indices) {
+                if (i in matchedExpectedIndices) continue
+                val matchIdx = actual.indices.firstOrNull { aIdx ->
+                    aIdx !in usedActualIndices && tokensMatch(expectedTokens[i], actual[aIdx], synonyms, allDigits)
                 }
-                if (matchIdx != -1) {
+                if (matchIdx != null) {
                     itemScores[i] = 0.5f
                     foundOutOfOrder++
-                    unmatchedActual.removeAt(matchIdx)
+                    usedActualIndices.add(matchIdx)
                 }
             }
         } else {
             for (i in expectedTokens.indices) {
-                val matchIdx = unmatchedActual.indexOfFirst { tok ->
-                    tokensMatch(expectedTokens[i], tok, synonyms)
+                val matchIdx = actual.indices.firstOrNull { aIdx ->
+                    aIdx !in usedActualIndices && tokensMatch(expectedTokens[i], actual[aIdx], synonyms, allDigits)
                 }
-                if (matchIdx != -1) {
+                if (matchIdx != null) {
                     itemScores[i] = 1f
                     matchedExactPos++
-                    unmatchedActual.removeAt(matchIdx)
+                    usedActualIndices.add(matchIdx)
                 }
             }
         }
@@ -160,9 +262,10 @@ class AnswerGrader(
         val rawScore = if (expectedTokens.isEmpty()) 0f else itemScores.sum() / expectedTokens.size
         val score = rawScore.coerceIn(0f, 1f)
         val isCorrect = score >= 0.85f
+        val likelyTruncated = expectedTokens.size >= 3 && actual.size <= 1 && asrConfidence <= 0f
         val errorType = when {
             isCorrect -> ErrorType.NONE
-            asrConfidence in 0.01f..minConfidenceForPenalty && score < 0.6f -> ErrorType.ASR_UNCERTAIN
+            isUncertainAsr(asrConfidence, likelyTruncated) && score < 0.6f -> ErrorType.ASR_UNCERTAIN
             foundOutOfOrder > 0 && matchedExactPos + foundOutOfOrder >= expectedTokens.size - 1 -> ErrorType.TRANSPOSITION
             actual.size < expectedTokens.size -> ErrorType.OMISSION
             actual.size > expectedTokens.size -> ErrorType.INTRUSION
@@ -173,6 +276,7 @@ class AnswerGrader(
             score >= 0.99f -> "Spot on."
             isCorrect -> "Close enough — great recall."
             errorType == ErrorType.TRANSPOSITION -> "Right items, slightly out of order. It was ${expectedTokens.joinToString(" ")}."
+            errorType == ErrorType.ASR_UNCERTAIN -> "Audio was unclear — not counted against your progress."
             else -> "Good try. The answer was ${expectedTokens.joinToString(" ")}."
         }
 
@@ -193,43 +297,73 @@ class AnswerGrader(
         asrConfidence: Float,
         displayAnswer: String
     ): DrillGradeResult {
-        val actual = normalizeTokens(transcript, stripFillers = true)
+        val actual = normalizeTokens(
+            raw = transcript,
+            stripFillers = true,
+            expandDigits = false,
+            allowDigitHomophones = false
+        )
         if (actual.isEmpty()) {
+            val protected = isUncertainAsr(asrConfidence, truncated = asrConfidence <= 0f)
             return DrillGradeResult(
                 score = 0f,
                 isCorrect = false,
-                errorType = ErrorType.OMISSION,
-                feedbackText = "Missed that one. Key answer: $displayAnswer.",
-                lowConfidenceProtected = asrConfidence in 0.01f..minConfidenceForPenalty
+                errorType = if (protected) ErrorType.ASR_UNCERTAIN else ErrorType.OMISSION,
+                feedbackText = if (protected) {
+                    "Mic didn't catch a clear answer — not counted against your progress."
+                } else {
+                    "Missed that one. Key answer: $displayAnswer."
+                },
+                lowConfidenceProtected = protected
             )
         }
 
-        var hits = 0
+        val actualJoined = actual.joinToString(" ")
+        var credit = 0f
         for (kw in expectedKeywords) {
-            val kwParts = normalizeTokens(kw, stripFillers = false)
-            val matched = if (kwParts.size == 1) {
-                actual.any { tokensMatch(kwParts[0], it, synonyms) }
-            } else {
-                kwParts.all { part -> actual.any { tokensMatch(part, it, synonyms) } }
+            // Preserve short non-filler tokens; drop pure articles so "the red coat" matches "red coat"
+            val kwParts = normalizeTokens(kw, stripFillers = false, expandDigits = false, allowDigitHomophones = false)
+                .filter { it !in setOf("the", "a", "an", "to", "of", "in", "on", "at", "was", "is") }
+                .ifEmpty { normalizeTokens(kw, stripFillers = false, expandDigits = false, allowDigitHomophones = false) }
+
+            val partHits = kwParts.count { part ->
+                actual.any { tok -> tokensMatch(part, tok, synonyms, allowDigitHomophones = false) }
             }
-            if (matched) hits++
+            val tokenRatio = if (kwParts.isEmpty()) 0f else partHits.toFloat() / kwParts.size
+            val semanticRatio = semanticMatcher.similarity(kwParts.joinToString(" "), actualJoined)
+            val best = max(tokenRatio, semanticRatio).coerceIn(0f, 1f)
+            // Full credit at >=0.99, generous partial credit for multi-word paraphrases
+            credit += when {
+                best >= 0.99f -> 1f
+                best >= 0.5f -> best
+                else -> 0f
+            }
         }
 
-        val score = if (expectedKeywords.isEmpty()) 0f else hits.toFloat() / expectedKeywords.size
-        val isCorrect = score >= 0.66f
+        val score = if (expectedKeywords.isEmpty()) 0f else (credit / expectedKeywords.size).coerceIn(0f, 1f)
+        val isCorrect = score >= 0.65f
+        val likelyTruncated = expectedKeywords.size >= 2 && actual.size <= 1 && asrConfidence <= 0f && score < 0.4f
         val errorType = when {
             isCorrect -> ErrorType.NONE
-            asrConfidence in 0.01f..minConfidenceForPenalty -> ErrorType.ASR_UNCERTAIN
+            isUncertainAsr(asrConfidence, likelyTruncated) -> ErrorType.ASR_UNCERTAIN
             else -> ErrorType.OMISSION
         }
         return DrillGradeResult(
             score = score,
             isCorrect = isCorrect,
             errorType = errorType,
-            feedbackText = if (isCorrect) "Nice recall." else "Key detail: $displayAnswer.",
+            feedbackText = when {
+                isCorrect -> "Nice recall."
+                errorType == ErrorType.ASR_UNCERTAIN -> "Mic seemed to cut off — not counted against your progress."
+                score >= 0.35f -> "Partially right. Key detail: $displayAnswer."
+                else -> "Key detail: $displayAnswer."
+            },
             lowConfidenceProtected = errorType == ErrorType.ASR_UNCERTAIN
         )
     }
+
+    private fun isUncertainAsr(confidence: Float, truncated: Boolean): Boolean =
+        (confidence in 0.01f..minConfidenceForPenalty) || truncated
 
     fun gradeInhibition(
         prompt: DrillPrompt,

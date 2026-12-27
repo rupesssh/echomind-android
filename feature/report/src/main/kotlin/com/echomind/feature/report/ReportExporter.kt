@@ -71,17 +71,24 @@ object ReportExporter {
             ink.typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
             canvas.drawText(row.domain.displayName, 116f, y, ink)
             muted.textSize = 26f
-            val pct = (row.currentAccuracy * 100).toInt().coerceIn(0, 100)
-            val deltaSuffix = row.deltaPct?.takeIf { it != 0 }?.let { if (it > 0) " (+$it%)" else " ($it%)" }.orEmpty()
-            canvas.drawText("$pct%$deltaSuffix", width - 270f, y, muted)
+            val acc = row.currentAccuracy
+            if (acc == null) {
+                canvas.drawText("—", width - 170f, y, muted)
+            } else {
+                val pct = (acc * 100).toInt().coerceIn(0, 100)
+                val deltaSuffix = row.deltaPct?.takeIf { it != 0 }?.let { if (it > 0) " (+$it%)" else " ($it%)" }.orEmpty()
+                canvas.drawText("$pct%$deltaSuffix", width - 270f, y, muted)
+            }
 
             val trackLeft = 116f
             val trackRight = width - 116f
             val barTop = y + 18f
             canvas.drawRoundRect(RectF(trackLeft, barTop, trackRight, barTop + 14f), 7f, 7f, barTrack)
-            val frac = row.currentAccuracy.coerceIn(0.05f, 1f)
-            val fillRight = trackLeft + (trackRight - trackLeft) * frac
-            canvas.drawRoundRect(RectF(trackLeft, barTop, fillRight, barTop + 14f), 7f, 7f, accent)
+            if (acc != null && acc > 0f) {
+                val frac = acc.coerceIn(0.03f, 1f)
+                val fillRight = trackLeft + (trackRight - trackLeft) * frac
+                canvas.drawRoundRect(RectF(trackLeft, barTop, fillRight, barTop + 14f), 7f, 7f, accent)
+            }
         }
 
         canvas.drawRoundRect(RectF(72f, 1066f, width - 72f, 1250f), 32f, 32f, cardBg)
