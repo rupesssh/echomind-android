@@ -10,5 +10,8 @@
 # Keep EchoMind pure domain enums used in Room CSV/name serialization
 -keep enum com.echomind.core.model.** { *; }
 
+# Keep ONNX Runtime JNI-bound classes for on-device MiniLM AI
+-keep class ai.onnxruntime.** { *; }
+
 # Silence harmless optional warnings
 -dontwarn kotlin.reflect.**

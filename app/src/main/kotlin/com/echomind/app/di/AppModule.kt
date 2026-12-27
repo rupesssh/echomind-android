@@ -12,8 +12,12 @@ import com.echomind.core.engine.drills.DrillRegistry
 import com.echomind.core.engine.fsrs.FsrsScheduler
 import com.echomind.core.engine.grader.AnswerGrader
 import com.echomind.core.engine.planner.SessionPlanner
+import com.echomind.core.aisemantic.MiniLmModelManager
+import com.echomind.core.aisemantic.OnDeviceSemanticMatcher
+import com.echomind.core.model.AiModelManager
 import com.echomind.core.model.AsrEngine
 import com.echomind.core.model.ContentProvider
+import com.echomind.core.model.SemanticMatcher
 import com.echomind.core.model.TtsEngine
 import com.echomind.core.model.VadEngine
 import com.echomind.core.voice.AdaptiveEnergyVadEngine
@@ -30,7 +34,7 @@ import javax.inject.Singleton
 
 /**
  * Central dependency graph wiring swappable offline voice engines,
- * pure Kotlin engines, offline English content banks, and local Room storage.
+ * on-device MiniLM AI semantic matcher, pure Kotlin engines, and local Room storage.
  */
 @Module
 @InstallIn(SingletonComponent::class)
@@ -57,7 +61,22 @@ object AppModule {
 
     @Provides
     @Singleton
-    fun provideAnswerGrader(): AnswerGrader = AnswerGrader()
+    fun provideMiniLmModelManager(@ApplicationContext context: Context): MiniLmModelManager =
+        MiniLmModelManager(context)
+
+    @Provides
+    @Singleton
+    fun provideAiModelManager(manager: MiniLmModelManager): AiModelManager = manager
+
+    @Provides
+    @Singleton
+    fun provideSemanticMatcher(manager: MiniLmModelManager): SemanticMatcher =
+        OnDeviceSemanticMatcher(manager)
+
+    @Provides
+    @Singleton
+    fun provideAnswerGrader(semanticMatcher: SemanticMatcher): AnswerGrader =
+        AnswerGrader(semanticMatcher = semanticMatcher)
 
     @Provides
     @Singleton

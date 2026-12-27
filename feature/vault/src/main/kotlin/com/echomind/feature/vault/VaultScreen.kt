@@ -83,7 +83,8 @@ import javax.inject.Inject
 @HiltViewModel
 class VaultViewModel @Inject constructor(
     private val repository: EchoMindRepository,
-    private val voice: VoiceController
+    private val voice: VoiceController,
+    private val aiModelManager: com.echomind.core.model.AiModelManager
 ) : ViewModel() {
 
     val notes: StateFlow<List<VaultNote>> = repository.vaultNotes
@@ -94,6 +95,9 @@ class VaultViewModel @Inject constructor(
 
     val availableVoices: StateFlow<List<TtsVoiceInfo>> = voice.availableVoices
     val selectedVoiceId: StateFlow<String?> = voice.selectedVoiceId
+    val aiModelState: StateFlow<com.echomind.core.model.AiModelState> = aiModelManager.state
+    val aiModelSizeMb: Int get() = aiModelManager.estimatedSizeMb
+    val aiModelName: String get() = aiModelManager.modelDisplayName
 
     private val _isListeningForNote = MutableStateFlow(false)
     val isListeningForNote: StateFlow<Boolean> = _isListeningForNote.asStateFlow()
@@ -102,6 +106,10 @@ class VaultViewModel @Inject constructor(
     val backupStatus: StateFlow<String?> = _backupStatus.asStateFlow()
 
     val isOfflinePackReady: Boolean get() = voice.isOfflineAsrAvailable
+
+    fun startAiModelDownload() = aiModelManager.startDownload()
+    fun cancelAiModelDownload() = aiModelManager.cancelDownload()
+    fun deleteAiModel() = aiModelManager.deleteModel()
 
     fun addNote(title: String, answer: String, hint: String) {
         if (title.isBlank() || answer.isBlank()) return
@@ -609,6 +617,130 @@ fun SettingsBottomSheet(
                     Icon(Icons.Outlined.Schedule, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.size(8.dp))
                     Text("Change time ($formattedTime)")
+                }
+            }
+
+            HorizontalDivider()
+
+            // Optional on-device MiniLM AI Pack for natural paraphrase understanding
+            val aiState by viewModel.aiModelState.collectAsStateWithLifecycle()
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Smart Answer AI",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        when (val st = aiState) {
+                            com.echomind.core.model.AiModelState.NotDownloaded -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = viewModel.aiModelName,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        Text(
+                                            text = "One-time ~${viewModel.aiModelSizeMb} MB · offline after",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    androidx.compose.material3.Button(
+                                        onClick = viewModel::startAiModelDownload,
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Text("Download")
+                                    }
+                                }
+                            }
+                            is com.echomind.core.model.AiModelState.Downloading -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = "Downloading · ${st.downloadedMb}/${st.totalMb} MB",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    TextButton(onClick = viewModel::cancelAiModelDownload) {
+                                        Text("Cancel")
+                                    }
+                                }
+                                androidx.compose.material3.LinearProgressIndicator(
+                                    progress = { st.progress },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            com.echomind.core.model.AiModelState.Loading -> {
+                                Text(
+                                    text = "Preparing AI model…",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                androidx.compose.material3.LinearProgressIndicator(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            is com.echomind.core.model.AiModelState.Ready -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "AI Active (Offline)",
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        Text(
+                                            text = "${st.modelName} · ${st.sizeMb} MB",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    TextButton(onClick = viewModel::deleteAiModel) {
+                                        Text("Remove", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                            }
+                            is com.echomind.core.model.AiModelState.Error -> {
+                                Text(
+                                    text = st.message,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                                OutlinedButton(
+                                    onClick = viewModel::startAiModelDownload,
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Text("Retry download")
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

@@ -1,0 +1,53 @@
+name: Build & Attach Release APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.8'
+
+      - name: Run unit tests & build release APK
+        run: gradle :core:engine:test :core:voice:testDebugUnitTest :core:ai-semantic:testDebugUnitTest :app:assembleRelease
+
+      - name: Sign APK with Android debug key (installable for testing)
+        run: |
+          BT=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -n 1)
+          keytool -genkeypair -v -keystore /tmp/test.jks -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass android -keypass android \
+            -dname "CN=EchoMind,O=EchoMind,C=US"
+          TAG="${GITHUB_REF_NAME:-latest}"
+          OUT="EchoMind-${TAG}.apk"
+          "$BT/zipalign" -f -p 4 app/build/outputs/apk/release/app-release-unsigned.apk /tmp/aligned.apk
+          "$BT/apksigner" sign --ks /tmp/test.jks --ks-key-alias androiddebugkey \
+            --ks-pass pass:android --key-pass pass:android \
+            --out "$OUT" /tmp/aligned.apk
+          echo "APK_PATH=$OUT" >> "$GITHUB_ENV"
+
+      - name: Attach APK to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.APK_PATH }}
+          generate_release_notes: true

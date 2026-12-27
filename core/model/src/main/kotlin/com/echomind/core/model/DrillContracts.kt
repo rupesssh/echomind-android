@@ -50,6 +50,27 @@ interface SemanticMatcher {
     fun similarity(expectedPhrase: String, actualTranscript: String): Float
 }
 
+sealed interface AiModelState {
+    data object NotDownloaded : AiModelState
+    data class Downloading(
+        val progress: Float,
+        val downloadedMb: Int,
+        val totalMb: Int
+    ) : AiModelState
+    data object Loading : AiModelState
+    data class Ready(val sizeMb: Int, val modelName: String) : AiModelState
+    data class Error(val message: String) : AiModelState
+}
+
+interface AiModelManager {
+    val state: kotlinx.coroutines.flow.StateFlow<AiModelState>
+    val estimatedSizeMb: Int
+    val modelDisplayName: String
+    fun startDownload()
+    fun cancelDownload()
+    fun deleteModel()
+}
+
 data class DrillGradeResult(
     val score: Float,
     val isCorrect: Boolean,

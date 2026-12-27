@@ -14,8 +14,11 @@ android {
         applicationId = "com.echomind.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.3.1"
+        versionCode = 7
+        versionName = "1.4.0"
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     buildTypes {
@@ -50,6 +53,7 @@ dependencies {
     implementation(project(":core:engine"))
     implementation(project(":core:data"))
     implementation(project(":core:voice"))
+    implementation(project(":core:ai-semantic"))
     implementation(project(":core:ui"))
     implementation(project(":feature:home"))
     implementation(project(":feature:session"))
